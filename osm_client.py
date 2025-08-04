@@ -78,3 +78,163 @@ class TTLCache:
             self._entries[key] = (now + ttl_seconds, copy.deepcopy(value))
 
 
+class RateLimiter:
+    """Thread-safe slot-based rate limiter enforcing Nominatim's 1 req/s policy."""
+
+    def __init__(
+        self,
+        min_interval_s: float = 1.0,
+        max_wait_s: float = 1.1,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.min_interval_s = min_interval_s
+        self.max_wait_s = max_wait_s
+        self.clock = clock
+        self.sleeper = sleeper
+        self._lock = threading.Lock()
+        self._next_allowed = float("-inf")
+
+    def acquire(self) -> None:
+        with self._lock:
+            now = self.clock()
+            slot = max(now, self._next_allowed)
+            wait = slot - now
+            if wait > self.max_wait_s:
+                raise OsmRateLimitError("Geocoding rate limit busy; please retry shortly.")
+            self._next_allowed = slot + self.min_interval_s
+
+        if wait > 0:
+            self.sleeper(wait)
+
+
+class OsmClient:
+    """Thread-safe client for Nominatim geocoding and Overpass POIs."""
+
+    def __init__(
+        self,
+        transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
+        max_wait_s: float = 1.1,
+    ) -> None:
+        self._cache = TTLCache(max_entries=128, clock=clock)
+        self._nominatim_limiter = RateLimiter(
+            min_interval_s=1.0,
+            max_wait_s=max_wait_s,
+            clock=clock,
+            sleeper=sleeper,
+        )
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(connect=3.0, read=12.0, write=5.0, pool=5.0),
+            follow_redirects=False,
+            transport=transport,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+
+    def close(self) -> None:
+        self._http.close()
+
+    def _request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        read_timeout: float = 7.0,
+    ) -> Any:
+        try:
+            resp = self._http.request(
+                method,
+                url,
+                params=params,
+                data=data,
+                timeout=httpx.Timeout(connect=3.0, read=read_timeout, write=5.0, pool=5.0),
+            )
+        except httpx.TimeoutException as exc:
+            raise OsmTimeoutError("OpenStreetMap upstream request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise OsmBadGatewayError("Could not reach OpenStreetMap upstream service.") from exc
+
+        if resp.status_code == 429:
+            raise OsmRateLimitError("OpenStreetMap rate limit exceeded.")
+        if 300 <= resp.status_code < 400:
+            raise OsmBadGatewayError("Unexpected redirect from OpenStreetMap upstream.")
+        if resp.status_code != 200:
+            raise OsmBadGatewayError(f"OpenStreetMap service returned status {resp.status_code}.")
+
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise OsmBadGatewayError("OpenStreetMap service returned non-JSON output.") from exc
+
+    def search_places(self, query: str, limit: int = 5) -> dict[str, Any]:
+        cleaned = query.strip()
+        cache_key = ("nominatim_search", cleaned.lower(), limit)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return {"results": cached, "count": len(cached), "cached": True}
+
+        self._nominatim_limiter.acquire()
+        raw = self._request_json(
+            "GET",
+            NOMINATIM_SEARCH_URL,
+            params={"q": cleaned, "format": "jsonv2", "limit": limit, "addressdetails": 1},
+            read_timeout=7.0,
+        )
+        if not isinstance(raw, list):
+            raise OsmBadGatewayError("Unexpected Nominatim search payload.")
+
+        results = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            try:
+                lat = round(float(item["lat"]), 5)
+                lon = round(float(item["lon"]), 5)
+            except (KeyError, TypeError, ValueError):
+                continue
+            results.append(
+                {
+                    "name": str(item.get("name") or item.get("display_name", "").split(",")[0]),
+                    "display_name": str(item.get("display_name") or ""),
+                    "type": str(item.get("type") or "place"),
+                    "lat": lat,
+                    "lon": lon,
+                }
+            )
+        self._cache.set(cache_key, results, ttl_seconds=3600.0)
+        return {"results": results, "count": len(results), "cached": False}
+
+    def reverse_geocode(self, lat: float, lon: float) -> dict[str, Any]:
+        rounded_lat = round(float(lat), 4)
+        rounded_lon = round(float(lon), 4)
+        cache_key = ("nominatim_reverse", rounded_lat, rounded_lon)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return {**cached, "cached": True}
+
+        self._nominatim_limiter.acquire()
+        raw = self._request_json(
+            "GET",
+            NOMINATIM_REVERSE_URL,
+            params={"lat": rounded_lat, "lon": rounded_lon, "format": "jsonv2"},
+            read_timeout=7.0,
+        )
+        if not isinstance(raw, dict):
+            raise OsmBadGatewayError("Unexpected Nominatim reverse payload.")
+        if raw.get("error"):
+            raise OsmNotFoundError("No OpenStreetMap address found at those coordinates.")
+
+        display_name = str(raw.get("display_name") or "")
+        short_name = str(raw.get("name") or display_name.split(",")[0] or "Selected point")
+        result = {
+            "lat": rounded_lat,
+            "lon": rounded_lon,
+            "name": short_name,
+            "display_name": display_name,
+        }
+        self._cache.set(cache_key, result, ttl_seconds=3600.0)
+        return {**result, "cached": False}
+
