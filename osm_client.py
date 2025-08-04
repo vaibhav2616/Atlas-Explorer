@@ -238,3 +238,76 @@ class OsmClient:
         self._cache.set(cache_key, result, ttl_seconds=3600.0)
         return {**result, "cached": False}
 
+    def find_pois(
+        self, lat: float, lon: float, radius_m: int = 800, category: str = "all", limit: int = 25
+    ) -> dict[str, Any]:
+        rounded_lat = round(float(lat), 3)
+        rounded_lon = round(float(lon), 3)
+        cache_key = ("overpass", rounded_lat, rounded_lon, radius_m, category, limit)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return {"pois": cached, "count": len(cached), "cached": True}
+
+        clauses = POI_CATEGORY_FILTERS[category]
+        union_body = "".join(
+            f"{clause}(around:{radius_m},{rounded_lat},{rounded_lon});" for clause in clauses
+        )
+        overpass_ql = f"[out:json][timeout:10];({union_body});out center {limit};"
+
+        raw = self._request_json(
+            "POST",
+            OVERPASS_URL,
+            data={"data": overpass_ql},
+            read_timeout=12.0,
+        )
+        if not isinstance(raw, dict):
+            raise OsmBadGatewayError("Unexpected Overpass payload.")
+
+        remark = str(raw.get("remark") or "")
+        if "timed out" in remark.lower() or "timeout" in remark.lower():
+            raise OsmTimeoutError("Overpass query timed out.")
+
+        elements = raw.get("elements")
+        if not isinstance(elements, list):
+            raise OsmBadGatewayError("Overpass response missing elements list.")
+
+        pois = []
+        for elem in elements:
+            if not isinstance(elem, dict):
+                continue
+            tags = elem.get("tags") or {}
+            if not isinstance(tags, dict):
+                continue
+            name = str(tags.get("name") or "").strip()
+            if not name:
+                continue
+
+            center = elem.get("center") if isinstance(elem.get("center"), dict) else {}
+            raw_lat = elem.get("lat") if elem.get("lat") is not None else center.get("lat")
+            raw_lon = elem.get("lon") if elem.get("lon") is not None else center.get("lon")
+            if raw_lat is None or raw_lon is None:
+                continue
+
+            kind = (
+                tags.get("amenity")
+                or tags.get("leisure")
+                or tags.get("tourism")
+                or tags.get("railway")
+                or tags.get("highway")
+                or "poi"
+            )
+            pois.append(
+                {
+                    "osm_id": f"{elem.get('type', 'node')}/{elem.get('id', 0)}",
+                    "name": name,
+                    "kind": str(kind),
+                    "lat": round(float(raw_lat), 5),
+                    "lon": round(float(raw_lon), 5),
+                    "website": str(tags.get("website") or ""),
+                }
+            )
+            if len(pois) >= limit:
+                break
+
+        self._cache.set(cache_key, pois, ttl_seconds=600.0)
+        return {"pois": pois, "count": len(pois), "cached": False}
