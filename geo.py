@@ -23,3 +23,27 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     return EARTH_RADIUS_M * c
 
 
+def build_pins_geojson(pins: list[dict[str, Any]]) -> dict[str, Any]:
+    """Serialize saved pins as an RFC 7946 GeoJSON FeatureCollection ([lon, lat])."""
+    features = []
+    for pin in pins:
+        features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    "id": pin["id"],
+                    "name": pin["name"],
+                    "category": pin["category"],
+                    "address": pin.get("address", ""),
+                    "note": pin.get("note", ""),
+                    "source": pin.get("source", "map_click"),
+                    "created_at": pin.get("created_at", ""),
+                },
+                "geometry": {
+                    "type": "Point",
+                    # RFC 7946 requires [longitude, latitude] ordering
+                    "coordinates": [float(pin["lon"]), float(pin["lat"])],
+                },
+            }
+        )
+    return {"type": "FeatureCollection", "features": features}
