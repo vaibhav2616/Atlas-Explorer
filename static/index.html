@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>AtlasPin OSM Explorer | Beginner Foundation</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <a href="#main-heading" class="skip-link visually-hidden">Skip to main content</a>
+
+  <div class="page-shell">
+    <header class="topbar">
+      <div>
+        <span class="badge">Level 7 • OpenStreetMap + Nominatim + Overpass + GeoJSON</span>
+        <h1 id="main-heading" tabindex="-1">AtlasPin OSM Explorer</h1>
+        <p class="subtitle">
+          Interactive OpenStreetMap viewer with rate-limited geocoding, nearby POIs, Haversine distance, and GeoJSON export.
+        </p>
+      </div>
+      <div class="header-actions">
+        <a href="/api/pins/geojson" download="osm-atlas-pins.geojson" class="btn btn-secondary">
+          Download GeoJSON ↓
+        </a>
+        <a href="/docs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary">
+          API Docs (/docs) ↗
+        </a>
+      </div>
+    </header>
+
+    <main class="workspace-grid">
+      <div class="map-column">
+        <!-- Submit-only Place Search (Nominatim Policy Compliant) -->
+        <section class="card" aria-labelledby="place-search-heading">
+          <h2 id="place-search-heading">Search OpenStreetMap Places</h2>
+          <search>
+            <form id="place-search-form" class="search-form" aria-labelledby="place-search-heading">
+              <div class="field">
+                <label for="place-query">Place or landmark <span aria-hidden="true">*</span></label>
+                <span id="place-hint" class="hint">
+                  Submit to search via Nominatim (1 req/sec rate limit respected). Click anywhere on the map to inspect coordinates.
+                </span>
+                <div class="search-row">
+                  <input
+                    type="search"
+                    id="place-query"
+                    name="q"
+                    required
+                    minlength="2"
+                    maxlength="120"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="search"
+                    aria-describedby="place-hint"
+                    data-error="place-error"
+                    placeholder="e.g. Vidhana Soudha, Bengaluru"
+                  />
+                  <button type="submit" id="place-submit" class="btn btn-primary">Find Place</button>
+                </div>
+                <div id="place-error" class="error-msg">
+                  <span role="img" aria-label="Error">❌</span> Please enter at least 2 characters to search a place.
+                </div>
+              </div>
+            </form>
+          </search>
+          <div id="search-results" class="pill-row"></div>
+          <p id="map-status" class="status-text" role="status">Click any marker or map point to inspect.</p>
+        </section>
+
+        <!-- Leaflet Map Viewport -->
+        <section class="card map-card" aria-labelledby="map-section-heading">
+          <div class="section-head">
+            <h2 id="map-section-heading">Interactive OpenStreetMap</h2>
+            <div class="poi-toolbar">
+              <label for="poi-category" class="sr-label">Nearby POI type</label>
+              <select id="poi-category">
+                <option value="all">All nearby POIs</option>
+                <option value="cafe">Cafes</option>
+                <option value="park">Parks</option>
+                <option value="museum">Museums</option>
+                <option value="transit">Transit stops</option>
+              </select>
+              <button type="button" id="find-pois-btn" class="btn btn-secondary">Scan Nearby POIs</button>
+            </div>
+          </div>
+
+          <div id="map-viewport" class="map-viewport" role="region" aria-label="OpenStreetMap interactive map"></div>
+          <div id="map-fallback" class="map-fallback hidden" role="status"></div>
+        </section>
+
+        <!-- Active Inspected Location -> Save Pin -->
+        <section class="card" aria-labelledby="save-pin-heading">
+          <h2 id="save-pin-heading">Save Pin to Atlas (SQLite)</h2>
+          <form id="pin-form" class="pin-form" aria-labelledby="save-pin-heading">
+            <div class="two-col">
+              <div class="field">
+                <label for="pin-name">Pin title <span aria-hidden="true">*</span></label>
+                <input
+                  type="text"
+                  id="pin-name"
+                  name="name"
+                  required
+                  minlength="1"
+                  maxlength="100"
+                  data-error="pin-name-error"
+                  placeholder="e.g. Favorite Coffee Spot"
+                />
+                <div id="pin-name-error" class="error-msg">
+                  <span role="img" aria-label="Error">❌</span> Pin title is required.
+                </div>
+              </div>
+              <div class="field">
+                <label for="pin-category">Category</label>
+                <select id="pin-category" name="category">
+                  <option value="Travel">Travel</option>
+                  <option value="Nature">Nature</option>
+                  <option value="Food">Food</option>
+                  <option value="Study">Study</option>
+                  <option value="Transit">Transit</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field">
+                <label for="pin-lat">Latitude</label>
+                <input type="text" id="pin-lat" name="lat" readonly value="12.9763" />
+              </div>
+              <div class="field">
+                <label for="pin-lon">Longitude</label>
+                <input type="text" id="pin-lon" name="lon" readonly value="77.5929" />
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="pin-address">Address (Reverse-geocoded)</label>
+              <input type="text" id="pin-address" name="address" maxlength="250" placeholder="Click map or search to populate..." />
+            </div>
+
+            <div class="field">
+              <label for="pin-note">Note (optional)</label>
+              <input type="text" id="pin-note" name="note" maxlength="300" placeholder="Add a short reminder..." />
+            </div>
+
+            <button type="submit" class="btn btn-primary">Save Pin</button>
+          </form>
+        </section>
+      </div>
+
+    </main>
+  </div>
+</body>
+</html>
