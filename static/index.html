@@ -150,7 +150,44 @@
         </section>
       </div>
 
+      <!-- Sidebar: Distance Measurement & Saved Pins -->
+      <aside class="sidebar-column" aria-label="Distance calculator and saved pins">
+        <section class="card" aria-labelledby="distance-heading">
+          <h2 id="distance-heading">Haversine Distance</h2>
+          <p class="hint">Compute straight-line distance between two saved pins in Python.</p>
+          <div class="stack-fields">
+            <div class="field">
+              <label for="dist-from">From Pin</label>
+              <select id="dist-from"></select>
+            </div>
+            <div class="field">
+              <label for="dist-to">To Pin</label>
+              <select id="dist-to"></select>
+            </div>
+            <button type="button" id="measure-btn" class="btn btn-primary">Measure Distance</button>
+            <p id="distance-result" class="distance-result" role="status">Select two pins to measure.</p>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="pins-heading">
+          <div class="section-head">
+            <h2 id="pins-heading">Saved Pins</h2>
+            <select id="filter-pin-category" aria-label="Filter saved pins by category">
+              <option value="All">All</option>
+              <option value="Nature">Nature</option>
+              <option value="Food">Food</option>
+              <option value="Study">Study</option>
+              <option value="Travel">Travel</option>
+              <option value="Transit">Transit</option>
+            </select>
+          </div>
+          <ul id="pins-list" class="pins-list"></ul>
+        </section>
+      </aside>
     </main>
   </div>
+
+  <script src="/static/vendor/leaflet.js"></script>
+  <script src="/static/app.js"></script>
 </body>
 </html>
