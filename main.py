@@ -336,6 +336,59 @@ def create_app(
         except (OsmTimeoutError, OsmRateLimitError, OsmBadGatewayError) as err:
             raise _map_osm_error(err) from err
 
+    @app.get("/api/pins")
+    def list_pins(category: str | None = Query(default=None)) -> dict[str, Any]:
+        items = active_db.list_pins(category=category)
+        return {"pins": items, "count": len(items)}
+
+    @app.post("/api/pins", status_code=status.HTTP_201_CREATED)
+    def create_pin(payload: PinCreate) -> dict[str, Any]:
+        return active_db.create_pin(payload)
+
+    # Register static /api/pins/geojson before parameterized /api/pins/{pin_id}
+    @app.get("/api/pins/geojson")
+    def export_pins_geojson() -> JSONResponse:
+        pins = active_db.list_pins()
+        fc = build_pins_geojson(pins)
+        return JSONResponse(
+            content=fc,
+            media_type="application/geo+json",
+            headers={
+                "Content-Disposition": 'attachment; filename="osm-atlas-pins.geojson"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.patch("/api/pins/{pin_id}")
+    def update_pin(pin_id: int, payload: PinUpdate) -> dict[str, Any]:
+        updated = active_db.update_pin(pin_id, payload)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Map pin not found.")
+        return updated
+
+    @app.delete("/api/pins/{pin_id}")
+    def delete_pin(pin_id: int) -> dict[str, Any]:
+        if not active_db.delete_pin(pin_id):
+            raise HTTPException(status_code=404, detail="Map pin not found.")
+        return {"deleted": True, "id": pin_id}
+
+    @app.get("/api/distance")
+    def measure_distance(
+        from_pin_id: int = Query(..., ge=1),
+        to_pin_id: int = Query(..., ge=1),
+    ) -> dict[str, Any]:
+        pin_a = active_db.get_pin(from_pin_id)
+        pin_b = active_db.get_pin(to_pin_id)
+        if pin_a is None or pin_b is None:
+            raise HTTPException(status_code=404, detail="One or both pins were not found.")
+        meters = haversine_distance(pin_a["lat"], pin_a["lon"], pin_b["lat"], pin_b["lon"])
+        return {
+            "from_pin": pin_a,
+            "to_pin": pin_b,
+            "distance_m": round(meters, 1),
+            "distance_km": round(meters / 1000.0, 3),
+            "distance_miles": round((meters / 1000.0) * 0.621371, 3),
+        }
 
     return app
 
