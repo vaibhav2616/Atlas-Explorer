@@ -256,3 +256,88 @@ def _map_osm_error(err: Exception) -> HTTPException:
     return HTTPException(status_code=502, detail=str(err))
 
 
+def create_app(
+    db: AtlasDB | None = None,
+    osm_client: OsmClient | None = None,
+) -> FastAPI:
+    active_db = db or AtlasDB()
+    owns_client = osm_client is None
+    active_client = osm_client or OsmClient()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if owns_client:
+                active_client.close()
+
+    app = FastAPI(
+        title="AtlasPin OSM Explorer API",
+        description="Beginner Foundation Level 7: OpenStreetMap Nominatim, Overpass POIs, Haversine & GeoJSON.",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        cleaned_errors = []
+        for err in exc.errors():
+            item = dict(err)
+            val = item.get("input")
+            if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+                item["input"] = str(val)
+            cleaned_errors.append(item)
+        return JSONResponse(status_code=422, content={"detail": cleaned_errors})
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def serve_home() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/geocode/search")
+    def geocode_search(
+        q: str = Query(..., min_length=1, max_length=120),
+        limit: int = Query(default=5, ge=1, le=10),
+    ) -> dict[str, Any]:
+        cleaned = q.strip()
+        if not cleaned:
+            raise HTTPException(status_code=422, detail="Search query cannot be empty.")
+        try:
+            return active_client.search_places(cleaned, limit=limit)
+        except (OsmTimeoutError, OsmRateLimitError, OsmBadGatewayError) as err:
+            raise _map_osm_error(err) from err
+
+    @app.get("/api/geocode/reverse")
+    def geocode_reverse(
+        lat: float = Query(..., ge=-90.0, le=90.0, allow_inf_nan=False),
+        lon: float = Query(..., ge=-180.0, le=180.0, allow_inf_nan=False),
+    ) -> dict[str, Any]:
+        try:
+            return active_client.reverse_geocode(lat=lat, lon=lon)
+        except (OsmTimeoutError, OsmRateLimitError, OsmNotFoundError, OsmBadGatewayError) as err:
+            raise _map_osm_error(err) from err
+
+    @app.get("/api/pois")
+    def nearby_pois(
+        lat: float = Query(..., ge=-90.0, le=90.0, allow_inf_nan=False),
+        lon: float = Query(..., ge=-180.0, le=180.0, allow_inf_nan=False),
+        radius_m: int = Query(default=800, ge=100, le=2000),
+        category: PoiCategory = Query(default="all"),
+        limit: int = Query(default=25, ge=1, le=50),
+    ) -> dict[str, Any]:
+        try:
+            return active_client.find_pois(
+                lat=lat, lon=lon, radius_m=radius_m, category=category, limit=limit
+            )
+        except (OsmTimeoutError, OsmRateLimitError, OsmBadGatewayError) as err:
+            raise _map_osm_error(err) from err
+
+
+    return app
+
+
+app = create_app()
