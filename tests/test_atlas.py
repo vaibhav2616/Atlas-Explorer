@@ -110,3 +110,177 @@ def test_rejects_nan_inf_bounds_and_invalid_category(tmp_path: Path):
     assert raw_nan.status_code == 422
 
 
+def test_nominatim_user_agent_rate_limiting_and_cache_bypass(tmp_path: Path):
+    seen_agents: list[str] = []
+    call_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_agents.append(request.headers.get("user-agent", ""))
+        call_count["n"] += 1
+        if "/reverse" in request.url.path:
+            if request.url.params.get("lat") == "0.0":
+                return httpx.Response(200, json={"error": "Unable to geocode"})
+            return httpx.Response(
+                200,
+                json={
+                    "display_name": "Cubbon Park, Bengaluru, India",
+                    "name": "Cubbon Park",
+                },
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "display_name": "Bengaluru, Karnataka, India",
+                    "name": "Bengaluru",
+                    "lat": "12.9716",
+                    "lon": "77.5946",
+                    "type": "city",
+                }
+            ],
+        )
+
+    client, now, sleeps = make_client(tmp_path, handler, max_wait_s=1.1)
+
+    # Search sets compliant User-Agent
+    s1 = client.get("/api/geocode/search?q=Bengaluru&limit=5")
+    assert s1.status_code == 200
+    assert s1.json()["cached"] is False
+    assert seen_agents[0].startswith("osm-atlas-explorer/")
+
+    # Immediate repeat hits cache without sleeping or calling upstream
+    s2 = client.get("/api/geocode/search?q=bengaluru&limit=5")
+    assert s2.status_code == 200
+    assert s2.json()["cached"] is True
+    assert call_count["n"] == 1
+    assert sleeps == []
+
+    # Immediate reverse geocode (cache miss) within <1s triggers rate-limiter sleep
+    r1 = client.get("/api/geocode/reverse?lat=12.9763&lon=77.5929")
+    assert r1.status_code == 200
+    assert r1.json()["display_name"] == "Cubbon Park, Bengaluru, India"
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(1.0)
+
+    # Ocean/unmapped reverse geocode returns 404
+    now[0] += 2.0
+    r_ocean = client.get("/api/geocode/reverse?lat=0.0&lon=0.0")
+    assert r_ocean.status_code == 404
+
+    # Strict 0-wait limiter rejects rapid concurrent miss with 429
+    strict_client, _, _ = make_client(tmp_path / "strict", handler, max_wait_s=0.0)
+    assert strict_client.get("/api/geocode/search?q=Tokyo").status_code == 200
+    assert strict_client.get("/api/geocode/search?q=Paris").status_code == 429
+
+
+def test_overpass_pois_way_center_and_error_mapping(tmp_path: Path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "overpass-api.de" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 101,
+                            "lat": 12.972,
+                            "lon": 77.641,
+                            "tags": {"name": "Cafe Node", "amenity": "cafe", "website": "https://example.com"},
+                        },
+                        {
+                            "type": "way",
+                            "id": 202,
+                            "center": {"lat": 12.976, "lon": 77.593},
+                            "tags": {"name": "Park Way", "leisure": "park"},
+                        },
+                        {
+                            "type": "relation",
+                            "id": 303,
+                            "center": {"lat": 12.979, "lon": 77.591},
+                            "tags": {"name": "Museum Relation", "tourism": "museum"},
+                        },
+                        {
+                            "type": "node",
+                            "id": 404,
+                            "tags": {"name": "Missing Coords"},
+                        },
+                    ]
+                },
+            )
+        return httpx.Response(200, json={})
+
+    client, _, _ = make_client(tmp_path, handler)
+    resp = client.get("/api/pois?lat=12.975&lon=77.600&radius_m=800&category=all")
+    assert resp.status_code == 200
+    pois = resp.json()["pois"]
+    assert len(pois) == 3
+    assert [p["name"] for p in pois] == ["Cafe Node", "Park Way", "Museum Relation"]
+
+    # Overpass HTTP 200 timeout remark maps to 504
+    c_to, _, _ = make_client(
+        tmp_path / "to",
+        lambda req: httpx.Response(200, json={"remark": "runtime error: Query timed out", "elements": []}),
+    )
+    assert c_to.get("/api/pois?lat=12.975&lon=77.600&category=cafe").status_code == 504
+
+    # Redirect maps to 502
+    c_redir, _, _ = make_client(
+        tmp_path / "redir",
+        lambda req: httpx.Response(302, headers={"Location": "http://127.0.0.1/"}),
+    )
+    assert c_redir.get("/api/pois?lat=12.975&lon=77.600&category=cafe").status_code == 502
+
+
+def test_pins_crud_haversine_and_geojson_lon_lat_order(tmp_path: Path):
+    client, _, _ = make_client(tmp_path, lambda req: httpx.Response(200, json={}))
+
+    # Distinct lat != lon to verify GeoJSON [lon, lat] order
+    created = client.post(
+        "/api/pins",
+        json={
+            "name": "India Gate",
+            "category": "Travel",
+            "lat": 28.6129,
+            "lon": 77.2295,
+            "address": "New Delhi, India",
+            "note": "Evening visit",
+        },
+    )
+    assert created.status_code == 201
+    pin_id = created.json()["id"]
+
+    # PATCH update
+    patched = client.patch(
+        f"/api/pins/{pin_id}",
+        json={"note": "Updated note", "category": "Nature"},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["note"] == "Updated note"
+    assert patched.json()["category"] == "Nature"
+
+    # GeoJSON endpoint returns RFC 7946 [lon, lat] and proper headers
+    geo = client.get("/api/pins/geojson")
+    assert geo.status_code == 200
+    assert "application/geo+json" in geo.headers["content-type"]
+    assert geo.headers.get("x-content-type-options") == "nosniff"
+    assert "attachment" in geo.headers.get("content-disposition", "")
+    fc = geo.json()
+    assert fc["type"] == "FeatureCollection"
+    india_gate = next(f for f in fc["features"] if f["properties"]["id"] == pin_id)
+    assert india_gate["geometry"]["type"] == "Point"
+    assert india_gate["geometry"]["coordinates"] == [77.2295, 28.6129]
+
+    # Haversine distance between two seeded pins
+    pins = client.get("/api/pins").json()["pins"]
+    dist = client.get(f"/api/distance?from_pin_id={pins[0]['id']}&to_pin_id={pins[1]['id']}")
+    assert dist.status_code == 200
+    ddata = dist.json()
+    expected_m = haversine_distance(pins[0]["lat"], pins[0]["lon"], pins[1]["lat"], pins[1]["lon"])
+    assert ddata["distance_m"] == pytest.approx(expected_m, rel=1e-3)
+    assert ddata["distance_km"] == pytest.approx(expected_m / 1000.0, rel=1e-2)
+
+    assert client.get("/api/distance?from_pin_id=1&to_pin_id=99999").status_code == 404
+
+    # Delete pin
+    assert client.delete(f"/api/pins/{pin_id}").status_code == 200
+    assert client.delete(f"/api/pins/{pin_id}").status_code == 404
