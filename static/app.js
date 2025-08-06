@@ -206,3 +206,238 @@ async function inspectCoordinates(lat, lon) {
   }
 }
 
+function renderPinMarkers() {
+  if (!state.pinsLayer) return;
+  state.pinsLayer.clearLayers();
+  for (const pin of state.pins) {
+    const marker = L.marker([pin.lat, pin.lon]);
+    marker.bindPopup(
+      buildPopupDom(`${pin.name} (${pin.category})`, pin.address, pin.note)
+    );
+    marker.addTo(state.pinsLayer);
+  }
+}
+
+function renderPoiMarkers() {
+  if (!state.poisLayer) return;
+  state.poisLayer.clearLayers();
+  for (const poi of state.pois) {
+    const marker = L.circleMarker([poi.lat, poi.lon], {
+      radius: 6,
+      color: "#b45309",
+      fillColor: "#f59e0b",
+      fillOpacity: 0.9,
+    });
+    marker.bindPopup(
+      buildPopupDom(poi.name, `OSM ${poi.kind} (${poi.osm_id})`, `${poi.lat}, ${poi.lon}`, poi.website)
+    );
+    marker.addTo(state.poisLayer);
+  }
+}
+
+function renderPinsSidebar() {
+  el.pinsList.innerHTML = "";
+  if (state.pins.length === 0) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = "No saved pins match that category.";
+    el.pinsList.appendChild(p);
+  } else {
+    for (const pin of state.pins) {
+      const li = document.createElement("li");
+      li.className = "pin-card";
+
+      const focusBtn = document.createElement("button");
+      focusBtn.type = "button";
+      focusBtn.className = "pin-focus-btn";
+
+      const title = document.createElement("span");
+      title.className = "pin-title";
+      title.textContent = `${pin.name} • ${pin.category}`;
+
+      const meta = document.createElement("span");
+      meta.className = "pin-meta";
+      meta.textContent = pin.address || `${pin.lat}, ${pin.lon}`;
+
+      focusBtn.append(title, meta);
+      focusBtn.addEventListener("click", () => {
+        el.pinLat.value = String(pin.lat);
+        el.pinLon.value = String(pin.lon);
+        el.pinName.value = pin.name;
+        el.pinAddress.value = pin.address || "";
+        if (state.map) state.map.setView([pin.lat, pin.lon], 15);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger";
+      delBtn.setAttribute("aria-label", `Delete ${pin.name}`);
+      delBtn.textContent = "Delete";
+      delBtn.addEventListener("click", async () => {
+        await apiJson(`/api/pins/${pin.id}`, { method: "DELETE" });
+        await loadPins();
+      });
+
+      li.append(focusBtn, delBtn);
+      el.pinsList.appendChild(li);
+    }
+  }
+
+  // Sync distance dropdowns
+  const prevFrom = el.distFrom.value;
+  const prevTo = el.distTo.value;
+  el.distFrom.innerHTML = "";
+  el.distTo.innerHTML = "";
+  for (const pin of state.pins) {
+    const optA = document.createElement("option");
+    optA.value = String(pin.id);
+    optA.textContent = pin.name;
+    el.distFrom.appendChild(optA);
+
+    const optB = document.createElement("option");
+    optB.value = String(pin.id);
+    optB.textContent = pin.name;
+    el.distTo.appendChild(optB);
+  }
+  if (state.pins.some((p) => String(p.id) === prevFrom)) el.distFrom.value = prevFrom;
+  if (state.pins.some((p) => String(p.id) === prevTo)) el.distTo.value = prevTo;
+  else if (state.pins.length > 1) el.distTo.value = String(state.pins[1].id);
+}
+
+async function loadPins() {
+  const cat = el.filterPinCategory.value;
+  const qs = cat && cat !== "All" ? `?category=${encodeURIComponent(cat)}` : "";
+  const data = await apiJson(`/api/pins${qs}`);
+  state.pins = data.pins;
+  renderPinsSidebar();
+  renderPinMarkers();
+}
+
+el.placeSearchForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!el.placeQuery.checkValidity()) {
+    el.placeQuery.classList.add("user-invalid-fallback");
+    syncPlaceValidation(true);
+    el.placeQuery.focus();
+    return;
+  }
+
+  el.placeSubmit.disabled = true;
+  el.searchResults.innerHTML = "";
+  el.mapStatus.textContent = "Searching OpenStreetMap Nominatim...";
+  try {
+    const data = await apiJson(`/api/geocode/search?q=${encodeURIComponent(el.placeQuery.value.trim())}&limit=5`);
+    if (data.results.length === 0) {
+      el.mapStatus.textContent = "No matching OpenStreetMap places found.";
+      return;
+    }
+
+    el.mapStatus.textContent = `Found ${data.results.length} place(s).`;
+    for (const place of data.results) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "result-pill";
+      btn.textContent = place.display_name || place.name;
+      btn.addEventListener("click", () => {
+        el.pinLat.value = String(place.lat);
+        el.pinLon.value = String(place.lon);
+        el.pinName.value = place.name;
+        el.pinAddress.value = place.display_name || "";
+        if (state.map) state.map.setView([place.lat, place.lon], 15);
+      });
+      el.searchResults.appendChild(btn);
+    }
+
+    const first = data.results[0];
+    el.pinLat.value = String(first.lat);
+    el.pinLon.value = String(first.lon);
+    el.pinName.value = first.name;
+    el.pinAddress.value = first.display_name || "";
+    if (state.map) state.map.setView([first.lat, first.lon], 14);
+  } catch (err) {
+    el.mapStatus.textContent = err.message;
+    announce(err.message);
+  } finally {
+    el.placeSubmit.disabled = false;
+  }
+});
+
+el.findPoisBtn.addEventListener("click", async () => {
+  const lat = Number(el.pinLat.value);
+  const lon = Number(el.pinLon.value);
+  const cat = el.poiCategory.value;
+  el.mapStatus.textContent = "Querying Overpass API for nearby places...";
+  try {
+    const data = await apiJson(
+      `/api/pois?lat=${encodeURIComponent(lat)}&lon=${encodeURIComponent(lon)}&radius_m=800&category=${encodeURIComponent(cat)}`
+    );
+    state.pois = data.pois;
+    renderPoiMarkers();
+    el.mapStatus.textContent = `Found ${data.count} nearby POI(s) around (${lat.toFixed(3)}, ${lon.toFixed(3)}).`;
+  } catch (err) {
+    el.mapStatus.textContent = err.message;
+  }
+});
+
+el.pinForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!el.pinName.checkValidity()) {
+    el.pinName.classList.add("user-invalid-fallback");
+    syncPinNameValidation(true);
+    el.pinName.focus();
+    return;
+  }
+
+  try {
+    await apiJson("/api/pins", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: el.pinName.value,
+        category: el.pinCategory.value,
+        lat: Number(el.pinLat.value),
+        lon: Number(el.pinLon.value),
+        address: el.pinAddress.value,
+        note: el.pinNote.value,
+        source: "map_click",
+      }),
+    });
+    el.pinNote.value = "";
+    el.mapStatus.textContent = `Saved pin "${el.pinName.value}".`;
+    await loadPins();
+  } catch (err) {
+    el.mapStatus.textContent = err.message;
+  }
+});
+
+el.measureBtn.addEventListener("click", async () => {
+  const fromId = el.distFrom.value;
+  const toId = el.distTo.value;
+  if (!fromId || !toId) return;
+  try {
+    const data = await apiJson(`/api/distance?from_pin_id=${encodeURIComponent(fromId)}&to_pin_id=${encodeURIComponent(toId)}`);
+    el.distanceResult.textContent =
+      `${data.from_pin.name} ↔ ${data.to_pin.name}: ${data.distance_km} km (${data.distance_miles} mi)`;
+
+    if (state.map) {
+      if (state.distanceLine) state.map.removeLayer(state.distanceLine);
+      state.distanceLine = L.polyline(
+        [
+          [data.from_pin.lat, data.from_pin.lon],
+          [data.to_pin.lat, data.to_pin.lon],
+        ],
+        { color: "#0f766e", weight: 3, dashArray: "6 6" }
+      ).addTo(state.map);
+      state.map.fitBounds(state.distanceLine.getBounds(), { padding: [40, 40] });
+    }
+  } catch (err) {
+    el.distanceResult.textContent = err.message;
+  }
+});
+
+el.filterPinCategory.addEventListener("change", loadPins);
+
+(async function init() {
+  initMap();
+  await loadPins();
+})();
